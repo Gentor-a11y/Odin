@@ -5,19 +5,24 @@ import com.mojang.blaze3d.platform.InputConstants
 import com.odtheking.odin.OdinMod.scope
 import com.odtheking.odin.clickgui.settings.RenderableSetting.Companion.withDependency
 import com.odtheking.odin.clickgui.settings.impl.*
+import com.odtheking.odin.clickgui.settings.impl.KeybindSetting.Companion.isDown
 import com.odtheking.odin.events.*
 import com.odtheking.odin.events.core.EventPriority
 import com.odtheking.odin.events.core.on
 import com.odtheking.odin.events.core.onReceive
 import com.odtheking.odin.features.Module
+import com.odtheking.odin.features.impl.render.Etherwarp
 import com.odtheking.odin.utils.Color
 import com.odtheking.odin.utils.Colors
+import com.odtheking.odin.utils.isEtherwarpItem
+import com.odtheking.odin.utils.itemId
 import com.odtheking.odin.utils.modMessage
 import com.odtheking.odin.utils.skyblock.dungeon.DungeonUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import net.minecraft.core.BlockPos
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket
+import net.minecraft.world.InteractionHand
 import net.minecraft.world.phys.AABB
 
 /**
@@ -67,6 +72,13 @@ object DungeonWaypoints : Module(
             modMessage("§aWaypoint type changed to §c${waypointType.label}§a.")
         }
 
+    private val triggerDropdown by DropdownSetting("Etherwarp Trigger Settings", desc = "Shows settings for the etherwarp trigger.")
+    private val etherTrigger by BooleanSetting("Etherwarp Trigger", false, desc = "Etherwarps when you aim at an etherwarp waypoint while sneaking.").withDependency { triggerDropdown }
+    private val triggerNeedsKey by BooleanSetting("Require Key", false, desc = "Only triggers while the trigger key is held.").withDependency { triggerDropdown && etherTrigger }
+    private val triggerKey by KeybindSetting("Trigger Key", InputConstants.UNKNOWN, "Key to hold for the etherwarp trigger.").withDependency { triggerDropdown && etherTrigger && triggerNeedsKey }
+    private val triggerTicks by NumberSetting("Ticks On Target", 1, 1..10, desc = "How many ticks you need to aim at the waypoint before it triggers.", unit = "t").withDependency { triggerDropdown && etherTrigger }
+    private val triggerRetry by NumberSetting("Retry Delay", 500, 250..1500, 50, desc = "How long to wait for the server before trying again. Keep this above your ping.", unit = "ms").withDependency { triggerDropdown && etherTrigger }
+
     var selectedPackIds by ListSetting("Selected Waypoint Packs", mutableListOf<String>())
     var editPackId by StringSetting("Edit Waypoint Pack", "", length = 256, desc = "", placeholder = "").hide()
     var loadedPacks: MutableMap<String, MutableMap<String, MutableList<DungeonWaypoint>>> = mutableMapOf()
@@ -87,9 +99,20 @@ object DungeonWaypoints : Module(
 
     private var packsLoaded = false
 
+    private var triggerTarget: BlockPos? = null
+    private var ticksOnTarget = 0
+    @Volatile
+    private var triggerBlockedUntil = 0L
+
     init {
         onReceive<ClientboundPlayerPositionPacket> {
             SecretWaypoints.onEtherwarp(this)
+            // Give the client time to apply the new position before aiming from it.
+            triggerBlockedUntil = System.currentTimeMillis() + 100L
+        }
+
+        on<TickEvent.End> {
+            tickEtherTrigger()
         }
 
         on<SecretPickupEvent.Bat> {
@@ -116,6 +139,8 @@ object DungeonWaypoints : Module(
             resetClickedWaypoints()
             lastEtherPos = null
             lastEtherTime = 0L
+            resetTriggerTarget()
+            triggerBlockedUntil = 0L
         }
 
         on<RenderExtractEvent> (EventPriority.HIGHEST) {
@@ -125,6 +150,48 @@ object DungeonWaypoints : Module(
         on<InputEvent> {
             handleEditorInput(this)
         }
+    }
+
+    private fun resetTriggerTarget() {
+        triggerTarget = null
+        ticksOnTarget = 0
+    }
+
+    private fun tickEtherTrigger() {
+        val target = findTriggerTarget() ?: return resetTriggerTarget()
+
+        if (target != triggerTarget) {
+            triggerTarget = target
+            ticksOnTarget = 0
+        }
+        if (++ticksOnTarget < triggerTicks) return
+
+        val player = mc.player ?: return
+        val now = System.currentTimeMillis()
+        lastEtherPos = target
+        lastEtherTime = now
+        triggerBlockedUntil = now + triggerRetry
+        resetTriggerTarget()
+        // Sent right away instead of queueing a click, so the aim can't move off the block first.
+        mc.gameMode?.useItem(player, InteractionHand.MAIN_HAND)
+    }
+
+    private fun findTriggerTarget(): BlockPos? {
+        if (!etherTrigger || allowEdits || !DungeonUtils.inClear || mc.gui.screen() != null) return null
+        if (triggerNeedsKey && !triggerKey.isDown()) return null
+        if (System.currentTimeMillis() < triggerBlockedUntil) return null
+
+        val player = mc.player ?: return null
+        val item = player.mainHandItem.isEtherwarpItem() ?: return null
+        val sneaking = player.lastSentInput.shift()
+        if (!sneaking && item.itemId != "ETHERWARP_CONDUIT") return null
+
+        val room = DungeonUtils.currentRoom ?: return null
+        if (room.waypoints.none { it.type == WaypointType.ETHERWARP && !it.isClicked }) return null
+
+        val etherPos = Etherwarp.getEtherPos(player.position(), Etherwarp.getEtherwarpDistance(item), etherWarp = true, sneaking = sneaking)
+        val pos = etherPos.pos?.takeIf { etherPos.succeeded } ?: return null
+        return pos.takeIf { room.waypoints.any { wp -> wp.type == WaypointType.ETHERWARP && !wp.isClicked && wp.blockPos == pos } }
     }
 
     @CommandParsable
