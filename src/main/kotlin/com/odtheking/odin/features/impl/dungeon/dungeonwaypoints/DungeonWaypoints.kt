@@ -24,6 +24,8 @@ import net.minecraft.core.BlockPos
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket
 import net.minecraft.world.InteractionHand
 import net.minecraft.world.phys.AABB
+import net.minecraft.world.phys.Vec3
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Custom Waypoints for Dungeons
@@ -73,7 +75,8 @@ object DungeonWaypoints : Module(
         }
 
     private val triggerDropdown by DropdownSetting("Etherwarp Trigger Settings", desc = "Shows settings for the etherwarp trigger.")
-    private val etherTrigger by BooleanSetting("Etherwarp Trigger", false, desc = "Etherwarps when you aim at an etherwarp waypoint while sneaking.").withDependency { triggerDropdown }
+    private val etherTrigger by BooleanSetting("Etherwarp Trigger", false, desc = "Etherwarps when you aim at a waypoint while sneaking.").withDependency { triggerDropdown }
+    private val triggerAllTypes by BooleanSetting("All Waypoint Types", true, desc = "Triggers on every waypoint instead of only etherwarp ones.").withDependency { triggerDropdown && etherTrigger }
     private val triggerNeedsKey by BooleanSetting("Require Key", false, desc = "Only triggers while the trigger key is held.").withDependency { triggerDropdown && etherTrigger }
     private val triggerKey by KeybindSetting("Trigger Key", InputConstants.UNKNOWN, "Key to hold for the etherwarp trigger.").withDependency { triggerDropdown && etherTrigger && triggerNeedsKey }
     private val triggerTicks by NumberSetting("Ticks On Target", 1, 1..10, desc = "How many ticks you need to aim at the waypoint before it triggers.", unit = "t").withDependency { triggerDropdown && etherTrigger }
@@ -101,11 +104,16 @@ object DungeonWaypoints : Module(
 
     private var triggerTarget: BlockPos? = null
     private var ticksOnTarget = 0
+    private val usedTargets: MutableSet<BlockPos> = ConcurrentHashMap.newKeySet()
     @Volatile
     private var triggerBlockedUntil = 0L
 
     init {
         onReceive<ClientboundPlayerPositionPacket> {
+            // Has to run first, onEtherwarp clears lastEtherPos.
+            lastEtherPos?.let { pos ->
+                if (System.currentTimeMillis() - lastEtherTime <= 1000 && change.position.distanceTo(Vec3(pos)) <= 3) usedTargets.add(pos)
+            }
             SecretWaypoints.onEtherwarp(this)
             // Give the client time to apply the new position before aiming from it.
             triggerBlockedUntil = System.currentTimeMillis() + 100L
@@ -140,6 +148,7 @@ object DungeonWaypoints : Module(
             lastEtherPos = null
             lastEtherTime = 0L
             resetTriggerTarget()
+            usedTargets.clear()
             triggerBlockedUntil = 0L
         }
 
@@ -187,12 +196,15 @@ object DungeonWaypoints : Module(
         if (!sneaking && item.itemId != "ETHERWARP_CONDUIT") return null
 
         val room = DungeonUtils.currentRoom ?: return null
-        if (room.waypoints.none { it.type == WaypointType.ETHERWARP && !it.isClicked }) return null
+        if (room.waypoints.none(::canTrigger)) return null
 
         val etherPos = Etherwarp.getEtherPos(player.position(), Etherwarp.getEtherwarpDistance(item), etherWarp = true, sneaking = sneaking)
         val pos = etherPos.pos?.takeIf { etherPos.succeeded } ?: return null
-        return pos.takeIf { room.waypoints.any { wp -> wp.type == WaypointType.ETHERWARP && !wp.isClicked && wp.blockPos == pos } }
+        return pos.takeIf { room.waypoints.any { wp -> wp.blockPos == pos && canTrigger(wp) } }
     }
+
+    private fun canTrigger(waypoint: DungeonWaypoint): Boolean =
+        !waypoint.isClicked && waypoint.blockPos !in usedTargets && (triggerAllTypes || waypoint.type == WaypointType.ETHERWARP)
 
     @CommandParsable
     enum class WaypointType {
