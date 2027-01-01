@@ -52,7 +52,35 @@ fun GuiGraphicsExtractor.fillRoom(room: DungeonRoom, color: Int) {
     }
 }
 
-fun GuiGraphicsExtractor.renderDoors(doors: Collection<DungeonDoor>) {
+/** Fills a room tile by tile, so it also works while only part of the room has been scanned. */
+private fun GuiGraphicsExtractor.fillTiles(room: DungeonRoom, color: Int) {
+    val tiles = room.tiles.toList()
+    for (tile in tiles) {
+        val x = tile.x * MAP_ROOM_GAP
+        val y = tile.z * MAP_ROOM_GAP
+        val right = IVec2(tile.x + 1, tile.z) in tiles
+        val down = IVec2(tile.x, tile.z + 1) in tiles
+
+        fill(x, y, x + MAP_ROOM_SIZE, y + MAP_ROOM_SIZE, color)
+        if (right) fill(x + MAP_ROOM_SIZE, y, x + MAP_ROOM_GAP, y + MAP_ROOM_SIZE, color)
+        if (down) fill(x, y + MAP_ROOM_SIZE, x + MAP_ROOM_SIZE, y + MAP_ROOM_GAP, color)
+        if (right && down && IVec2(tile.x + 1, tile.z + 1) in tiles) fill(x + MAP_ROOM_SIZE, y + MAP_ROOM_SIZE, x + MAP_ROOM_GAP, y + MAP_ROOM_GAP, color)
+    }
+}
+
+private fun funnyDoorColor(door: DungeonDoor): Color {
+    val rooms = listOfNotNull(DungeonScan.tiles[door.originTileIndex].room, DungeonScan.tiles[door.destinationTileIndex].room)
+    val color = when (door.type) {
+        DoorType.Wither -> return DungeonMap.witherDoorColor
+        DoorType.Blood -> DungeonMap.bloodDoorColor
+        DoorType.Fairy -> DungeonMap.fairyDoorColor
+        else -> rooms.firstOrNull { it.type != RoomType.NORMAL && it.type != RoomType.RARE && it.type != RoomType.FAIRY }
+            ?.let { roomTypeColor(it.type) } ?: DungeonMap.normalDoorColor
+    }
+    return if (rooms.size == 2 && rooms.all { it.isViewable }) color else color.darker(DungeonMap.undiscoveredBrightness)
+}
+
+fun GuiGraphicsExtractor.renderDoors(doors: Collection<DungeonDoor>, funny: Boolean = false) {
     val rg = MAP_ROOM_GAP
     val half = (MAP_ROOM_SIZE - 8) / 2f
 
@@ -64,7 +92,7 @@ fun GuiGraphicsExtractor.renderDoors(doors: Collection<DungeonDoor>) {
             door.position.x * rg + offset.x * MAP_ROOM_SIZE + offset.z * half,
             door.position.z * rg + offset.z * MAP_ROOM_SIZE + offset.x * half
         )
-        fill(0, 0, 4 + 4 * offset.z, 4 + 4 * offset.x, door.color.rgba)
+        fill(0, 0, 4 + 4 * offset.z, 4 + 4 * offset.x, (if (funny) funnyDoorColor(door) else door.color).rgba)
         pose().popMatrix()
     }
 }
@@ -116,10 +144,11 @@ fun GuiGraphicsExtractor.renderIcon(pos: IVec2, identifier: Identifier) {
     blit(RenderPipelines.GUI_TEXTURED, identifier, pos.x + 2, pos.z + 2, size.toFloat(), size.toFloat(), size, size, size, size)
 }
 
-fun GuiGraphicsExtractor.renderRoomText(room: DungeonRoom) {
+fun GuiGraphicsExtractor.renderRoomText(room: DungeonRoom, funny: Boolean = false) {
     if (room.type.equalsOneOf(RoomType.UNDISCOVERED, RoomType.FAIRY, RoomType.ENTRANCE, RoomType.BLOOD)) return
 
-    if (!room.shouldShowName || (DungeonMap.roomText == DungeonMap.RoomTextOption.ROOM_SECRETS && (room.data?.maxSecrets ?: 0) == 0)) {
+    val showName = room.shouldShowName || (funny && room.data != null)
+    if (!showName || (DungeonMap.roomText == DungeonMap.RoomTextOption.ROOM_SECRETS && (room.data?.maxSecrets ?: 0) == 0)) {
         when (room.checkmark) {
             MapCheckmark.GREEN -> green
             MapCheckmark.WHITE -> white
@@ -136,7 +165,7 @@ fun GuiGraphicsExtractor.renderRoomText(room: DungeonRoom) {
         MapCheckmark.GREEN -> Colors.MINECRAFT_GREEN
         MapCheckmark.WHITE -> Colors.WHITE
         MapCheckmark.RED   -> Colors.MINECRAFT_RED
-        else               -> Color(100, 100, 100)
+        else               -> if (funny && !room.isViewable) Color(170, 170, 170) else Color(100, 100, 100)
     }.rgba
 
     val secretsLine = if ((room.data?.maxSecrets ?: 0) > 0) " ${room.foundSecrets ?: "?"}/${room.data?.maxSecrets}" else ""
@@ -215,11 +244,14 @@ fun GuiGraphicsExtractor.renderPlayers() {
     pose().popMatrix()
 }
 
-fun GuiGraphicsExtractor.renderMap(rooms: Collection<DungeonRoom>, doors: Collection<DungeonDoor>, pathHints: Collection<DungeonTile>) {
-    renderDoors(doors)
+fun GuiGraphicsExtractor.renderMap(rooms: Collection<DungeonRoom>, doors: Collection<DungeonDoor>, pathHints: Collection<DungeonTile>, funny: Boolean = false) {
+    renderDoors(doors, funny)
+    if (funny) for (room in rooms) if (!room.isViewable && room.data != null) fillTiles(room, roomTypeColor(room.type).darker(DungeonMap.undiscoveredBrightness).rgba)
     for (room in rooms) if (room.isViewable) fillRoom(room, (if (room.mapSeen || room.type == RoomType.ENTRANCE) roomTypeColor(room.type) else DungeonMap.pendingRoomColor).rgba)
-    for (room in rooms) renderRoomText(room)
-    renderPathHints(pathHints, rooms)
+    for (room in rooms) renderRoomText(room, funny)
+    // Scanned rooms are already drawn on the funny map, so only guess the ones that are still unknown.
+    if (funny) renderPathHints(pathHints.filter { it.room?.data == null }, rooms.filter { it.data == null })
+    else renderPathHints(pathHints, rooms)
 }
 
 fun buildExampleRooms(): List<DungeonRoom> {
