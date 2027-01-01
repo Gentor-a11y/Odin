@@ -2,7 +2,12 @@ package com.odtheking.odin.features.impl.dungeon.map
 
 import com.odtheking.odin.clickgui.settings.RenderableSetting.Companion.withDependency
 import com.odtheking.odin.clickgui.settings.impl.*
+import com.odtheking.odin.events.TickEvent
+import com.odtheking.odin.events.core.on
 import com.odtheking.odin.features.Module
+import com.odtheking.odin.features.impl.dungeon.map.tile.DoorRotation
+import com.odtheking.odin.features.impl.dungeon.map.tile.DoorType
+import com.odtheking.odin.features.impl.dungeon.map.tile.DungeonDoor
 import com.odtheking.odin.features.impl.dungeon.map.tile.DungeonRoom
 import com.odtheking.odin.utils.Color
 import com.odtheking.odin.utils.Color.Companion.darker
@@ -14,12 +19,18 @@ import com.odtheking.odin.utils.network.webSocket
 import com.odtheking.odin.utils.render.hollowFill
 import com.odtheking.odin.utils.skyblock.dungeon.DungeonUtils
 import net.minecraft.client.gui.GuiGraphicsExtractor
+import net.minecraft.client.multiplayer.ClientLevel
+import net.minecraft.core.BlockPos
+import net.minecraft.world.item.DyeColor
+import net.minecraft.world.level.block.Blocks
 
 object DungeonMap : Module(
     name = "Dungeon Map",
     description = "Displays the dungeon map."
 ) {
     private val disableBoss by BooleanSetting("Disable in Boss", true, desc = "Disables the map during boss fights.")
+    private val funnyMap by BooleanSetting("Funny Map", false, desc = "Shows rooms and doors that have not been discovered yet.")
+    val undiscoveredBrightness by NumberSetting("Undiscovered Brightness", 0.5f, 0.1..1.0, 0.05f, desc = "How bright undiscovered rooms are on the funny map.").withDependency { funnyMap }
 
     val backgroundOutline by ColorSetting("Background Outline", Colors.BLACK, true, desc = "The color of the background border.")
     val backgroundColor by ColorSetting("Background Color", Colors.BLACK.withAlpha(0.1f), true, desc = "Background color of the map.")
@@ -61,6 +72,22 @@ object DungeonMap : Module(
     private val exampleDoors by lazy { buildExampleDoors() }
     private const val MAP_PX = 128
 
+    /** Doors found in loaded chunks. Kept apart from [DungeonScan.doors] so only the funny map uses them. */
+    private val hiddenDoors = HashMap<IVec2, DungeonDoor>()
+    private val doorRoofHeights = setOf(73, 74, 81, 82)
+    private val scannedDoorSpots = HashSet<IVec2>()
+    private var scannedLevel: ClientLevel? = null
+    private var scanCooldown = 0
+
+    init {
+        on<TickEvent.End> {
+            if (!funnyMap || !DungeonUtils.inDungeons || DungeonUtils.inBoss) return@on
+            if (--scanCooldown > 0) return@on
+            scanCooldown = 10
+            scanHiddenDoors()
+        }
+    }
+
     private val mapHud by HUD("Dungeon Map", "Displays the dungeon map.", false, example = {
         drawMapFrame {
             pose().translate(5f, 5f)
@@ -73,9 +100,42 @@ object DungeonMap : Module(
             pose().translate(DungeonScan.startX.toFloat(), DungeonScan.startY.toFloat())
             pose().scale(DungeonScan.roomSize / 16f)
 
-            renderMap(DungeonScan.rooms, DungeonScan.doors.values, DungeonScan.pathHints)
+            val doors = if (funnyMap) DungeonScan.doors.values + hiddenDoors.filterKeys { !DungeonScan.doors.containsKey(it) }.values else DungeonScan.doors.values
+            renderMap(DungeonScan.rooms, doors, DungeonScan.pathHints, funnyMap)
 
             if (!DungeonUtils.inBoss) renderPlayers()
+        }
+    }
+
+    private fun scanHiddenDoors() {
+        val level = mc.level ?: return
+        if (level !== scannedLevel) {
+            scannedLevel = level
+            hiddenDoors.clear()
+            scannedDoorSpots.clear()
+        }
+
+        for (x in 0..5) for (z in 0..5) for (rotation in DoorRotation.entries) {
+            if (x + rotation.offset.x > 5 || z + rotation.offset.z > 5) continue
+            // Same key format as MapScan, so doors on the real map replace these.
+            val key = IVec2(-12 + 2 * x + rotation.offset.x, -12 + 2 * z + rotation.offset.z)
+            if (key in scannedDoorSpots) continue
+
+            val door = DungeonDoor(IVec2(x, z), rotation, DoorType.Normal, normalDoorColor)
+            val roof = (140 downTo 60).firstOrNull { y ->
+                val state = level.getBlockState(BlockPos(door.worldX, y, door.worldZ))
+                !state.isAir && state.block !== Blocks.GOLD_BLOCK
+            } ?: continue // chunk not loaded yet, or nothing there
+
+            scannedDoorSpots.add(key)
+            if (roof !in doorRoofHeights) continue
+
+            door.type = when (level.getBlockState(BlockPos(door.worldX, 69, door.worldZ)).block) {
+                Blocks.COAL_BLOCK -> DoorType.Wither
+                Blocks.DYED_TERRACOTTA.pick(DyeColor.RED) -> DoorType.Blood
+                else -> DoorType.Normal
+            }
+            hiddenDoors[key] = door
         }
     }
 
